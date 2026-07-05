@@ -1,0 +1,912 @@
+     1	import os
+     2	import re
+     3	import urllib.request
+     4	import xml.etree.ElementTree as ET
+     5	import json
+     6	from pathlib import Path
+     7	from typing import List, Optional
+     8	from dotenv import load_dotenv
+     9	
+    10	from fastapi import FastAPI, HTTPException, Request
+    11	from fastapi.responses import JSONResponse, FileResponse
+    12	from fastapi.staticfiles import StaticFiles
+    13	from pydantic import BaseModel, Field
+    14	
+    15	from google import genai
+    16	from google.genai import types
+    17	
+    18	load_dotenv(override=True)
+    19	
+    20	app = FastAPI(title="PaperMate Backend")
+    21	
+    22	@app.on_event("startup")
+    23	async def startup_event():
+    24	    # Sync cached parsed papers to Drive on startup
+    25	    await trigger_drive_sync_background()
+    26	
+    27	
+    28	# Setup directories
+    29	PARSED_PAPERS_DIR = Path(__file__).parent / "parsed_papers"
+    30	PARSED_PAPERS_DIR.mkdir(exist_ok=True)
+    31	PDF_DIR = Path(__file__).parent / "pdfs"
+    32	PDF_DIR.mkdir(exist_ok=True)
+    33	STATIC_DIR = Path(__file__).parent / "static"
+    34	STATIC_DIR.mkdir(exist_ok=True)
+    35	EXTRACTED_DIR = STATIC_DIR / "extracted"
+    36	EXTRACTED_DIR.mkdir(exist_ok=True)
+    37	
+    38	# Helper to initialize the GenAI Client based on available authentication
+    39	def get_genai_client() -> genai.Client:
+    40	    api_key = os.getenv("GEMINI_API_KEY")
+    41	    if api_key:
+    42	        return genai.Client(api_key=api_key)
+    43	    else:
+    44	        # Vertex AI / Google Cloud Default Credentials fallback
+    45	        import google.auth
+    46	        try:
+    47	            _, project_id = google.auth.default()
+    48	            if not os.getenv("GOOGLE_CLOUD_PROJECT"):
+    49	                os.environ["GOOGLE_CLOUD_PROJECT"] = project_id
+    50	        except Exception:
+    51	            pass
+    52	        if not os.getenv("GOOGLE_CLOUD_LOCATION"):
+    53	            os.environ["GOOGLE_CLOUD_LOCATION"] = "us-central1"
+    54	        return genai.Client(vertexai=True)
+    55	
+    56	# Pydantic models for structured output and request/response validation
+    57	class Section(BaseModel):
+    58	    title: str = Field(description="The section header/title (e.g., '1. Introduction')")
+    59	    content: str = Field(description="The full detailed text content of this section, using Markdown formatting and LaTeX for equations")
+    60	    summary: str = Field(description="A simplified, easy-to-understand summary of this section in simple terms (1-2 paragraphs)")
+    61	
+    62	class PaperAnalysis(BaseModel):
+    63	    title: str = Field(description="The overall title of the research paper")
+    64	    authors: List[str] = Field(description="List of authors who wrote the paper")
+    65	    sections: List[Section] = Field(description="List of parsed sections in sequential order")
+    66	
+    67	class AnalyzeRequest(BaseModel):
+    68	    url: str
+    69	
+    70	class ExplainRequest(BaseModel):
+    71	    text: str
+    72	    paper_title: str
+    73	
+    74	class PodcastTurn(BaseModel):
+    75	    speaker: str = Field(description="Either 'Sarah' or 'Dan'")
+    76	    dialogue: str = Field(description="Conversation turn/dialogue explaining the paper's concepts in highly natural, engaging spoken English (using contractions, natural conversational transitions, and brief exclamation phrases).")
+    77	
+    78	class FAQItem(BaseModel):
+    79	    question: str = Field(description="A frequent question a student might ask about this paper")
+    80	    answer: str = Field(description="The detailed explanation in simple terms")
+    81	
+    82	class NotebookLMStudySuite(BaseModel):
+    83	    briefing_doc: str = Field(description="A high-level briefing document summarizing the paper's core contributions, methodology, experiments, and results in clean Markdown.")
+    84	    podcast_script: List[PodcastTurn] = Field(description="Dialogue turns between Sarah (interviewer) and Dan (expert) summarizing and debating the paper. Make it conversational, engaging, and around 15-20 turns total.")
+    85	    faqs: List[FAQItem] = Field(description="5 key frequently asked questions with clear, detailed answers.")
+    86	
+    87	class TTSRequest(BaseModel):
+    88	    arxiv_id: str
+    89	    turn_index: int
+    90	    speaker: str
+    91	    text: str
+    92	
+    93	def extract_pdf_text(pdf_path: Path) -> str:
+    94	    from pypdf import PdfReader
+    95	    try:
+    96	        reader = PdfReader(pdf_path)
+    97	        text = ""
+    98	        for i, page in enumerate(reader.pages):
+    99	            text += f"--- PAGE {i+1} ---\n"
+   100	            text += page.extract_text() or ""
+   101	            text += "\n"
+   102	        return text
+   103	    except Exception as e:
+   104	        print(f"Error extracting PDF text: {e}")
+   105	        return ""
+   106	
+   107	async def generate_llm_content(prompt: str, response_schema=None, pdf_path: Path = None) -> str:
+   108	    openrouter_key = os.getenv("OPENROUTER_API_KEY")
+   109	    if openrouter_key:
+   110	        import httpx
+   111	        model_name = os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.1-70b-instruct")
+   112	        print(f"Routing query to OpenRouter (Model: {model_name})...")
+   113	        
+   114	        user_content = prompt
+   115	        if pdf_path:
+   116	            pdf_text = extract_pdf_text(pdf_path)
+   117	            user_content = f"{prompt}\n\nPDF Document Text Content:\n{pdf_text}"
+   118	            
+   119	        headers = {
+   120	            "Authorization": f"Bearer {openrouter_key}",
+   121	            "Content-Type": "application/json",
+   122	            "HTTP-Referer": "https://github.com/google/papermate",
+   123	            "X-Title": "PaperMate Studio Suite"
+   124	        }
+   125	        
+   126	        messages = [
+   127	            {"role": "user", "content": user_content}
+   128	        ]
+   129	        
+   130	        data = {
+   131	            "model": model_name,
+   132	            "messages": messages,
+   133	            "temperature": 0.1
+   134	        }
+   135	        
+   136	        if response_schema:
+   137	            import json
+   138	            schema_json = json.dumps(response_schema.model_json_schema(), indent=2)
+   139	            data["response_format"] = {"type": "json_object"}
+   140	            messages[0]["content"] += f"\n\nCRITICAL: You must return a valid JSON object matching exactly this JSON schema:\n{schema_json}\nDo not output any markdown formatting wrapper (like ```json) or explanation outside the JSON object. Output ONLY raw JSON."
+   141	            
+   142	        async with httpx.AsyncClient() as client:
+   143	            response = await client.post(
+   144	                "https://openrouter.ai/api/v1/chat/completions",
+   145	                headers=headers,
+   146	                json=data,
+   147	                timeout=120.0
+   148	            )
+   149	            
+   150	            if response.status_code != 200:
+   151	                raise Exception(f"OpenRouter API error: {response.text}")
+   152	                
+   153	            res_json = response.json()
+   154	            choices = res_json.get("choices", [])
+   155	            if not choices:
+   156	                raise Exception(f"OpenRouter returned empty choices: {response.text}")
+   157	                
+   158	            content = choices[0].get("message", {}).get("content", "").strip()
+   159	            
+   160	            if response_schema:
+   161	                content_clean = content
+   162	                if content_clean.startswith("```"):
+   163	                    start_idx = content_clean.find("{")
+   164	                    end_idx = content_clean.rfind("}")
+   165	                    if start_idx != -1 and end_idx != -1:
+   166	                        content_clean = content_clean[start_idx:end_idx+1]
+   167	                return content_clean
+   168	                
+   169	            return content
+   170	    else:
+   171	        print("Routing query to Gemini 2.5 Flash...")
+   172	        client = get_genai_client()
+   173	        contents = []
+   174	        if pdf_path:
+   175	            with open(pdf_path, "rb") as f:
+   176	                pdf_bytes = f.read()
+   177	            contents.append(types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"))
+   178	        
+   179	        contents.append(prompt)
+   180	        
+   181	        config_args = {}
+   182	        if response_schema:
+   183	            config_args["response_mime_type"] = "application/json"
+   184	            config_args["response_schema"] = response_schema
+   185	            config_args["temperature"] = 0.1
+   186	        else:
+   187	            config_args["temperature"] = 0.2
+   188	            
+   189	        import asyncio
+   190	        loop = asyncio.get_event_loop()
+   191	        response = await loop.run_in_executor(
+   192	            None,
+   193	            lambda: client.models.generate_content(
+   194	                model="gemini-2.5-flash",
+   195	                contents=contents,
+   196	                config=types.GenerateContentConfig(**config_args)
+   197	            )
+   198	        )
+   199	        return response.text
+   200	
+   201	class SaveConceptRequest(BaseModel):
+   202	    paper_title: str
+   203	    concept_name: str
+   204	    markdown_content: str
+   205	
+   206	class GoogleDriveHelper:
+   207	    def __init__(self):
+   208	        self.service = None
+   209	        self.initialize_client()
+   210	
+   211	    def initialize_client(self):
+   212	        try:
+   213	            # Attempt to use Application Default Credentials (ADC)
+   214	            # We explicitly request the drive.file scope so it only reads/writes files it creates
+   215	            scopes = ["https://www.googleapis.com/auth/drive.file"]
+   216	            import google.auth
+   217	            creds, project = google.auth.default(scopes=scopes)
+   218	            from googleapiclient.discovery import build
+   219	            self.service = build("drive", "v3", credentials=creds)
+   220	            print(f"Google Drive API initialized successfully using ADC. Project: {project}")
+   221	        except Exception as e:
+   222	            print(f"Warning: Failed to initialize Google Drive client via ADC: {e}")
+   223	            self.service = None
+   224	
+   225	    def is_ready(self) -> bool:
+   226	        return self.service is not None
+   227	
+   228	    def get_or_create_folder(self, folder_name: str, parent_id: str = None) -> str:
+   229	        if not self.is_ready():
+   230	            return None
+   231	            
+   232	        try:
+   233	            # Build query
+   234	            q = f"name = '{folder_name}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+   235	            if parent_id:
+   236	                q += f" and '{parent_id}' in parents"
+   237	                
+   238	            response = self.service.files().list(
+   239	                q=q,
+   240	                spaces="drive",
+   241	                fields="files(id, name)",
+   242	                pageSize=1
+   243	            ).execute()
+   244	            
+   245	            files = response.get("files", [])
+   246	            if files:
+   247	                return files[0]["id"]
+   248	                
+   249	            # If folder does not exist, create it
+   250	            file_metadata = {
+   251	                "name": folder_name,
+   252	                "mimeType": "application/vnd.google-apps.folder"
+   253	            }
+   254	            if parent_id:
+   255	                file_metadata["parents"] = [parent_id]
+   256	                
+   257	            folder = self.service.files().create(
+   258	                body=file_metadata,
+   259	                fields="id"
+   260	            ).execute()
+   261	            
+   262	            print(f"Created folder '{folder_name}' in Google Drive (ID: {folder.get('id')})")
+   263	            return folder.get("id")
+   264	            
+   265	        except Exception as e:
+   266	            print(f"Error in get_or_create_folder for '{folder_name}': {e}")
+   267	            return None
+   268	
+   269	    def upload_or_update_file(
+   270	        self,
+   271	        file_name: str,
+   272	        content: str,
+   273	        mime_type: str = "text/markdown",
+   274	        parent_id: str = None
+   275	    ) -> str:
+   276	        if not self.is_ready():
+   277	            return None
+   278	            
+   279	        try:
+   280	            # Check if file already exists in this parent folder
+   281	            q = f"name = '{file_name}' and trashed = false"
+   282	            if parent_id:
+   283	                q += f" and '{parent_id}' in parents"
+   284	                
+   285	            response = self.service.files().list(
+   286	                q=q,
+   287	                spaces="drive",
+   288	                fields="files(id, name)",
+   289	                pageSize=1
+   290	            ).execute()
+   291	            
+   292	            files = response.get("files", [])
+   293	            
+   294	            # Prepare content media upload
+   295	            from googleapiclient.http import MediaInMemoryUpload
+   296	            media = MediaInMemoryUpload(
+   297	                content.encode("utf-8"),
+   298	                mimetype=mime_type,
+   299	                resumable=True
+   300	            )
+   301	            
+   302	            if files:
+   303	                # Update existing file content
+   304	                file_id = files[0]["id"]
+   305	                updated_file = self.service.files().update(
+   306	                    fileId=file_id,
+   307	                    media_body=media,
+   308	                    fields="id"
+   309	                ).execute()
+   310	                print(f"Updated file '{file_name}' in Google Drive (ID: {updated_file.get('id')})")
+   311	                return updated_file.get("id")
+   312	            else:
+   313	                # Create new file
+   314	                file_metadata = {
+   315	                    "name": file_name
+   316	                }
+   317	                if parent_id:
+   318	                    file_metadata["parents"] = [parent_id]
+   319	                    
+   320	                new_file = self.service.files().create(
+   321	                    body=file_metadata,
+   322	                    media_body=media,
+   323	                    fields="id"
+   324	                ).execute()
+   325	                print(f"Uploaded file '{file_name}' to Google Drive (ID: {new_file.get('id')})")
+   326	                return new_file.get("id")
+   327	                
+   328	        except Exception as e:
+   329	            print(f"Error in upload_or_update_file for '{file_name}': {e}")
+   330	            return None
+   331	
+   332	    def sync_parsed_cache(self, local_cache_dir: Path):
+   333	        """
+   334	        Background task to sync local parsed JSON cache files to Drive.
+   335	        """
+   336	        if not self.is_ready():
+   337	            return
+   338	            
+   339	        try:
+   340	            # 1. Resolve parent PaperMate_Parsed_Cache folder in Drive
+   341	            parent_folder_id = self.get_or_create_folder("PaperMate_Parsed_Cache")
+   342	            if not parent_folder_id:
+   343	                return
+   344	                
+   345	            print("Syncing local parsed_papers cache to Google Drive...")
+   346	            for local_file in local_cache_dir.glob("*.json"):
+   347	                if local_file.is_file():
+   348	                    with open(local_file, "r", encoding="utf-8") as f:
+   349	                        file_content = f.read()
+   350	                    self.upload_or_update_file(
+   351	                        file_name=local_file.name,
+   352	                        content=file_content,
+   353	                        mime_type="application/json",
+   354	                        parent_id=parent_folder_id
+   355	                    )
+   356	            print("Sync completed successfully.")
+   357	        except Exception as e:
+   358	            print(f"Error syncing parsed cache to Google Drive: {e}")
+   359	
+   360	# Instantiate global helper
+   361	drive_helper = GoogleDriveHelper()
+   362	
+   363	async def trigger_drive_sync_background():
+   364	    import asyncio
+   365	    if drive_helper.is_ready():
+   366	        asyncio.create_task(
+   367	            asyncio.to_thread(drive_helper.sync_parsed_cache, PARSED_PAPERS_DIR)
+   368	        )
+   369	
+   370	# Extract arXiv ID from URL or return string if it's already an ID
+   371	def extract_arxiv_id(url: str) -> str:
+   372	    url_clean = url.strip()
+   373	    
+   374	    # Remove protocol
+   375	    url_clean = re.sub(r'^https?://', '', url_clean)
+   376	    # Remove www. or export. if present
+   377	    url_clean = re.sub(r'^(?:www\.|export\.)?', '', url_clean)
+   378	    # Remove leading "arxiv:" or "ARXIV:"
+   379	    url_clean = re.sub(r'^(?i:arxiv:)', '', url_clean)
+   380	    
+   381	    # If the URL contains arxiv.org
+   382	    if 'arxiv.org' in url_clean:
+   383	        # Match standard path structures
+   384	        match = re.search(r'arxiv\.org/(?:abs|pdf|html)/([^\s\?\#]+)', url_clean)
+   385	        if match:
+   386	            arxiv_id = match.group(1)
+   387	            # Remove trailing .pdf if it's a PDF link
+   388	            if arxiv_id.endswith('.pdf'):
+   389	                arxiv_id = arxiv_id[:-4]
+   390	            return arxiv_id
+   391	            
+   392	    # For a direct ID (possibly ending with .pdf)
+   393	    if url_clean.endswith('.pdf'):
+   394	        url_clean = url_clean[:-4]
+   395	        
+   396	    return url_clean
+   397	
+   398	
+   399	# Fetch recent papers from arXiv API
+   400	@app.get("/api/recent-papers")
+   401	def get_recent_papers():
+   402	    url = "http://export.arxiv.org/api/query?search_query=cat:cs.AI&sortBy=submittedDate&sortOrder=descending&max_results=2"
+   403	    try:
+   404	        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (PaperMate/1.0)'})
+   405	        with urllib.request.urlopen(req) as response:
+   406	            xml_data = response.read()
+   407	        
+   408	        root = ET.fromstring(xml_data)
+   409	        papers = []
+   410	        
+   411	        # XML Namespace mapping
+   412	        ns = {'atom': 'http://www.w3.org/2005/Atom'}
+   413	        
+   414	        for entry in root.findall("atom:entry", ns):
+   415	            paper = {}
+   416	            
+   417	            # ID
+   418	            id_node = entry.find("atom:id", ns)
+   419	            if id_node is not None:
+   420	                paper["id"] = id_node.text.split("/abs/")[-1]
+   421	            
+   422	            # Title
+   423	            title_node = entry.find("atom:title", ns)
+   424	            if title_node is not None:
+   425	                paper["title"] = title_node.text.replace("\n", " ").strip()
+   426	                
+   427	            # Summary
+   428	            summary_node = entry.find("atom:summary", ns)
+   429	            if summary_node is not None:
+   430	                paper["summary"] = summary_node.text.replace("\n", " ").strip()
+   431	                
+   432	            # Authors
+   433	            authors = []
+   434	            for author_node in entry.findall("atom:author", ns):
+   435	                name_node = author_node.find("atom:name", ns)
+   436	                if name_node is not None:
+   437	                    authors.append(name_node.text)
+   438	            paper["authors"] = authors
+   439	            
+   440	            # PDF URL
+   441	            pdf_url = ""
+   442	            for link in entry.findall("atom:link", ns):
+   443	                if link.get("title") == "pdf":
+   444	                    pdf_url = link.get("href")
+   445	            paper["pdf_url"] = pdf_url or f"https://arxiv.org/pdf/{paper.get('id')}.pdf"
+   446	            
+   447	            papers.append(paper)
+   448	            
+   449	        # Scan PARSED_PAPERS_DIR to collect history of previously parsed papers
+   450	        history = []
+   451	        if PARSED_PAPERS_DIR.exists():
+   452	            for file_path in PARSED_PAPERS_DIR.glob("*.json"):
+   453	                try:
+   454	                    with open(file_path, "r", encoding="utf-8") as f:
+   455	                        data = json.load(f)
+   456	                        paper_id = file_path.stem.replace("_", "/")
+   457	                        history.append({
+   458	                            "id": paper_id,
+   459	                            "title": data.get("title", "Unknown Title"),
+   460	                            "authors": data.get("authors", []),
+   461	                            "parsed_at": os.path.getmtime(file_path)
+   462	                        })
+   463	                except Exception as e:
+   464	                    print(f"Error reading history file {file_path}: {e}")
+   465	                    
+   466	        # Sort history by parsed time descending
+   467	        history.sort(key=lambda x: x.get("parsed_at", 0), reverse=True)
+   468	        for item in history:
+   469	            item.pop("parsed_at", None)
+   470	            
+   471	        return {"status": "success", "papers": papers, "history": history}
+   472	    except Exception as e:
+   473	        return JSONResponse(
+   474	            status_code=500,
+   475	            content={"status": "error", "message": f"Failed to fetch recent papers: {str(e)}"}
+   476	        )
+   477	
+   478	# Analyze paper (download PDF and structure using Gemini)
+   479	@app.post("/api/analyze")
+   480	async def analyze_paper(req: AnalyzeRequest):
+   481	    arxiv_id = extract_arxiv_id(req.url)
+   482	    if not arxiv_id:
+   483	        raise HTTPException(
+   484	            status_code=400,
+   485	            detail="Invalid arXiv link or ID format. Example: https://arxiv.org/abs/1706.03762"
+   486	        )
+   487	    
+   488	    # Safe filename for category-based old IDs (e.g. math/0111001 -> math_0111001)
+   489	    safe_id = arxiv_id.replace("/", "_")
+   490	    cache_path = PARSED_PAPERS_DIR / f"{safe_id}.json"
+   491	    pdf_path = PDF_DIR / f"{safe_id}.pdf"
+   492	    
+   493	    # Return cached results if available
+   494	    if cache_path.exists():
+   495	        try:
+   496	            with open(cache_path, "r", encoding="utf-8") as f:
+   497	                data = json.load(f)
+   498	            return {"status": "success", "arxiv_id": arxiv_id, "data": data}
+   499	        except Exception:
+   500	            pass # Cache reading failed, rebuild
+   501	            
+   502	    # Check if PDF is already downloaded
+   503	    if pdf_path.exists():
+   504	        print(f"Loading local PDF from {pdf_path}...")
+   505	        try:
+   506	            with open(pdf_path, "rb") as f:
+   507	                pdf_bytes = f.read()
+   508	        except Exception as e:
+   509	            raise HTTPException(
+   510	                status_code=500,
+   511	                detail=f"Error reading local PDF: {str(e)}"
+   512	            )
+   513	    else:
+   514	        # Download PDF
+   515	        pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
+   516	        print(f"Downloading PDF from {pdf_url} to {pdf_path}...")
+   517	        try:
+   518	            headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+   519	            request = urllib.request.Request(pdf_url, headers=headers)
+   520	            with urllib.request.urlopen(request) as response:
+   521	                pdf_bytes = response.read()
+   522	            
+   523	            with open(pdf_path, "wb") as f:
+   524	                f.write(pdf_bytes)
+   525	        except urllib.error.HTTPError as e:
+   526	            if e.code == 404:
+   527	                raise HTTPException(
+   528	                    status_code=404,
+   529	                    detail=f"arXiv paper not found (ID: {arxiv_id}). Check the ID/link."
+   530	                )
+   531	            raise HTTPException(
+   532	                status_code=500,
+   533	                detail=f"Error downloading PDF: {str(e)}"
+   534	            )
+   535	        except Exception as e:
+   536	            raise HTTPException(
+   537	                status_code=500,
+   538	                detail=f"Network error downloading PDF: {str(e)}"
+   539	            )
+   540	
+   541	    # Extract images from PDF
+   542	    extracted_images = []
+   543	    paper_extracted_dir = EXTRACTED_DIR / safe_id
+   544	    try:
+   545	        from pypdf import PdfReader
+   546	        reader = PdfReader(pdf_path)
+   547	        for page_num, page in enumerate(reader.pages):
+   548	            for img_idx, image in enumerate(page.images):
+   549	                ext = Path(image.name).suffix or ".png"
+   550	                img_name = f"image_page_{page_num + 1}_{img_idx}{ext}"
+   551	                img_path = paper_extracted_dir / img_name
+   552	                img_path.parent.mkdir(parents=True, exist_ok=True)
+   553	                with open(img_path, "wb") as f:
+   554	                    f.write(image.data)
+   555	                extracted_images.append({
+   556	                    "name": img_name,
+   557	                    "page": page_num + 1,
+   558	                    "url": f"/extracted/{safe_id}/{img_name}"
+   559	                })
+   560	        print(f"Extracted {len(extracted_images)} images from PDF.")
+   561	    except Exception as e:
+   562	        print(f"Error extracting images: {e}")
+   563	
+   564	    # Analyze PDF with Gemini
+   565	    try:
+   566	        # Build image context for Gemini
+   567	        if extracted_images:
+   568	            img_info_list = [f"- Page {img['page']}: `{img['url']}` (Name: {img['name']})" for img in extracted_images]
+   569	            img_info_str = "\n".join(img_info_list)
+   570	            image_instruction = (
+   571	                f"IMPORTANT: We have extracted the images/figures/diagrams/tables from the PDF pages. Below is the list of extracted images and their URLs:\n"
+   572	                f"{img_info_str}\n\n"
+   573	                f"For any section that references a figure, chart, table, diagram, or illustration from a page, you MUST insert the corresponding image tag "
+   574	                f"in the 'content' markdown. Example: `![Figure Description]({extracted_images[0]['url']})` using the exact URL path. "
+   575	                f"Place the figures naturally in the text where they are discussed. Do not invent figure names or paths not listed above."
+   576	            )
+   577	        else:
+   578	            image_instruction = ""
+   579	
+   580	        prompt = (
+   581	            "Read this academic paper and analyze its content. Extract the overall paper title, authors, "
+   582	            "and divide the paper content into its main sections (e.g., Abstract, Introduction, Methodology, "
+   583	            "Experiments, Related Work, Conclusion). For each section, provide: \n"
+   584	            "1. 'title': The title of the section.\n"
+   585	            "2. 'content': The full text of the section in detail, formatted in beautiful, readable Markdown. Include any key equations in LaTeX format (e.g. using $...$ or $$...$$).\n"
+   586	            "3. 'summary': A simplified, easy-to-understand explanation of this section's core ideas in simple terms (1-2 paragraphs).\n\n"
+   587	            f"{image_instruction}\n\n"
+   588	            "Ensure the output conforms strictly to the JSON schema."
+   589	        )
+   590	
+   591	        llm_response = await generate_llm_content(
+   592	            prompt=prompt,
+   593	            response_schema=PaperAnalysis,
+   594	            pdf_path=pdf_path
+   595	        )
+   596	        
+   597	        # Parse and cache response
+   598	        analysis_data = json.loads(llm_response)
+   599	        with open(cache_path, "w", encoding="utf-8") as f:
+   600	            json.dump(analysis_data, f, indent=2, ensure_ascii=False)
+   601	            
+   602	        # Trigger background sync to Google Drive
+   603	        await trigger_drive_sync_background()
+   604	            
+   605	        return {"status": "success", "arxiv_id": arxiv_id, "data": analysis_data}
+   606	        
+   607	    except Exception as e:
+   608	        # Clean up failed download
+   609	        if pdf_path.exists():
+   610	            pdf_path.unlink()
+   611	        raise HTTPException(
+   612	            status_code=500,
+   613	            detail=f"Failed to analyze paper via Gemini API: {str(e)}"
+   614	        )
+   615	
+   616	# Save concept to Google Drive
+   617	@app.post("/api/drive/save")
+   618	async def save_concept_to_drive(req: SaveConceptRequest):
+   619	    if not drive_helper.is_ready():
+   620	        raise HTTPException(
+   621	            status_code=503,
+   622	            detail="Google Drive API client is not initialized. Please ensure GCP Application Default Credentials are configured."
+   623	        )
+   624	        
+   625	    try:
+   626	        import asyncio
+   627	        import re
+   628	        
+   629	        def perform_save():
+   630	            # 1. Resolve parent folder named after the paper
+   631	            safe_paper_title = re.sub(r'[\\/*?:"<>|]', "", req.paper_title).strip()
+   632	            paper_folder_id = drive_helper.get_or_create_folder(safe_paper_title)
+   633	            if not paper_folder_id:
+   634	                raise Exception("Failed to resolve or create paper folder on Google Drive.")
+   635	                
+   636	            # 2. Save the concept markdown file inside that folder
+   637	            safe_concept_name = re.sub(r'[\\/*?:"<>|]', "", req.concept_name).strip()[:100]
+   638	            file_name = f"{safe_concept_name}.md"
+   639	            file_id = drive_helper.upload_or_update_file(
+   640	                file_name=file_name,
+   641	                content=req.markdown_content,
+   642	                mime_type="text/markdown",
+   643	                parent_id=paper_folder_id
+   644	            )
+   645	            if not file_id:
+   646	                raise Exception("Failed to upload/update concept file on Google Drive.")
+   647	                
+   648	            return file_id
+   649	            
+   650	        file_id = await asyncio.to_thread(perform_save)
+   651	        return {"status": "success", "file_id": file_id}
+   652	        
+   653	    except Exception as e:
+   654	        raise HTTPException(
+   655	            status_code=500,
+   656	            detail=f"Google Drive upload failed: {str(e)}"
+   657	        )
+   658	
+   659	# Explain highlighted concept
+   660	@app.post("/api/explain")
+   661	async def explain_concept(req: ExplainRequest):
+   662	    if not req.text.strip():
+   663	        raise HTTPException(status_code=400, detail="No text highlighted.")
+   664	        
+   665	    try:
+   666	        prompt = (
+   667	            f"You are an expert academic tutor. The user has highlighted the following text, phrase, or equation "
+   668	            f"from the paper '{req.paper_title}':\n\n"
+   669	            f"\"{req.text}\"\n\n"
+   670	            "Please explain this concept or equation in simple, clear terms. "
+   671	            "Your response MUST include:\n"
+   672	            "1. An explanation of any mathematical terms, symbols, or jargon used.\n"
+   673	            "2. A description of the overall concept or formula.\n"
+   674	            "3. At least 2 concrete, intuitive examples (including a simple toy example or analogy if it is an equation or complex algorithm).\n\n"
+   675	            "Format your response in beautiful, readable Markdown."
+   676	        )
+   677	        
+   678	        llm_response = await generate_llm_content(prompt=prompt)
+   679	        return {"status": "success", "explanation": llm_response}
+   680	        
+   681	    except Exception as e:
+   682	        raise HTTPException(
+   683	            status_code=500,
+   684	            detail=f"Failed to generate explanation: {str(e)}"
+   685	        )
+   686	
+   687	# Generate NotebookLM Study Suite
+   688	@app.post("/api/notebooklm")
+   689	async def generate_notebooklm_suite(req: AnalyzeRequest):
+   690	    arxiv_id = extract_arxiv_id(req.url)
+   691	    if not arxiv_id:
+   692	        raise HTTPException(
+   693	            status_code=400,
+   694	            detail="Invalid paper ID or URL layout."
+   695	        )
+   696	        
+   697	    safe_id = arxiv_id.replace("/", "_")
+   698	    paper_path = PARSED_PAPERS_DIR / f"{safe_id}.json"
+   699	    suite_path = PARSED_PAPERS_DIR / f"{safe_id}_notebooklm.json"
+   700	    
+   701	    if not paper_path.exists():
+   702	        raise HTTPException(
+   703	            status_code=404,
+   704	            detail="Paper must be analyzed first before generating Study Suite."
+   705	        )
+   706	        
+   707	    # Return cached study suite if available
+   708	    if suite_path.exists():
+   709	        try:
+   710	            with open(suite_path, "r", encoding="utf-8") as f:
+   711	                data = json.load(f)
+   712	            return {"status": "success", "arxiv_id": arxiv_id, "data": data}
+   713	        except Exception:
+   714	            pass # Re-generate if reading fails
+   715	            
+   716	    # Load analyzed paper section contents
+   717	    try:
+   718	        with open(paper_path, "r", encoding="utf-8") as f:
+   719	            paper_data = json.load(f)
+   720	            
+   721	        sections_text = ""
+   722	        for sec in paper_data.get("sections", []):
+   723	            sections_text += f"## {sec.get('title')}\n{sec.get('content')}\n\n"
+   724	            
+   725	        prompt = (
+   726	            f"You are NotebookLM. Based on the following academic paper titled '{paper_data.get('title')}', "
+   727	            "generate a comprehensive study suite consisting of:\n"
+   728	            "1. A Briefing Document: An executive summary of the paper in structured Markdown.\n"
+   729	            "2. A Podcast Dialogue Script: An audio overview script between 'Sarah' (the show host, inquisitive, asks clarifying questions) "
+   730	            "and 'Dan' (the expert researcher, breaks down complex topics in simple analogies). The tone MUST be highly conversational, "
+   731	            "warm, and natural—just like a real podcast. The hosts should address each other by name (Sarah and Dan) naturally, "
+   732	            "and use spoken-English conventions (e.g., contractions, short exclamation phrases like 'Right!', 'Exactly!', 'Oh, interesting!', "
+   733	            "and brief remarks). Avoid any robotic or mechanical language. Never use 'Host A' or 'Host B'.\n"
+   734	            "3. FAQs: 5 key questions and detailed answers explaining the paper's core contributions.\n\n"
+   735	            "Paper Content:\n"
+   736	            f"{sections_text[:30000]}"
+   737	        )
+   738	        
+   739	        llm_response = await generate_llm_content(
+   740	            prompt=prompt,
+   741	            response_schema=NotebookLMStudySuite
+   742	        )
+   743	        
+   744	        suite_data = json.loads(llm_response)
+   745	        
+   746	        # Save to disk
+   747	        with open(suite_path, "w", encoding="utf-8") as f:
+   748	            json.dump(suite_data, f, indent=2, ensure_ascii=False)
+   749	            
+   750	        # Trigger background sync to Google Drive
+   751	        await trigger_drive_sync_background()
+   752	            
+   753	        return {"status": "success", "arxiv_id": arxiv_id, "data": suite_data}
+   754	        
+   755	    except Exception as e:
+   756	        raise HTTPException(
+   757	            status_code=500,
+   758	            detail=f"Failed to generate study suite: {str(e)}"
+   759	        )
+   760	
+   761	# Helper to dynamically fetch voices that the user is actually authorized to use
+   762	async def get_user_voice_ids(api_key: str):
+   763	    import httpx
+   764	    try:
+   765	        print("Fetching authorized voices list from ElevenLabs API...")
+   766	        async with httpx.AsyncClient() as client:
+   767	            response = await client.get(
+   768	                "https://api.elevenlabs.io/v1/voices",
+   769	                headers={"xi-api-key": api_key},
+   770	                timeout=10.0
+   771	            )
+   772	            if response.status_code == 200:
+   773	                data = response.json()
+   774	                voices = data.get("voices", [])
+   775	                
+   776	                sarah_voice = None
+   777	                dan_voice = None
+   778	                
+   779	                # Check for female/male labels
+   780	                for v in voices:
+   781	                    labels = v.get("labels", {})
+   782	                    gender = str(labels.get("gender", "")).lower()
+   783	                    
+   784	                    if gender == "female" and not sarah_voice:
+   785	                        sarah_voice = v.get("voice_id")
+   786	                        print(f"Matched Sarah to user voice: '{v.get('name')}' ({sarah_voice})")
+   787	                    elif gender == "male" and not dan_voice:
+   788	                        dan_voice = v.get("voice_id")
+   789	                        print(f"Matched Dan to user voice: '{v.get('name')}' ({dan_voice})")
+   790	                
+   791	                # Fallback to order-based selection if gender labels aren't found
+   792	                if not sarah_voice and len(voices) > 0:
+   793	                    sarah_voice = voices[0].get("voice_id")
+   794	                    print(f"Fallback Sarah to first user voice: ({sarah_voice})")
+   795	                if not dan_voice and len(voices) > 1:
+   796	                    dan_voice = voices[1].get("voice_id")
+   797	                    print(f"Fallback Dan to second user voice: ({dan_voice})")
+   798	                elif not dan_voice and len(voices) > 0:
+   799	                    dan_voice = voices[0].get("voice_id")
+   800	                    print(f"Fallback Dan to first user voice: ({dan_voice})")
+   801	                    
+   802	                return sarah_voice, dan_voice
+   803	    except Exception as e:
+   804	        print(f"Error querying ElevenLabs authorized voices: {e}")
+   805	    return None, None
+   806	
+   807	@app.post("/api/tts")
+   808	async def get_tts_audio(req: TTSRequest):
+   809	    api_key = os.getenv("ELEVEN_LABS_API_KEY")
+   810	    if not api_key:
+   811	        raise HTTPException(
+   812	            status_code=400,
+   813	            detail="ELEVEN_LABS_API_KEY is not configured in .env."
+   814	        )
+   815	        
+   816	    safe_id = req.arxiv_id.replace("/", "_")
+   817	    
+   818	    # Save audio files inside static/audio_cache/{safe_id}/
+   819	    cache_dir = STATIC_DIR / "audio_cache" / safe_id
+   820	    cache_dir.mkdir(parents=True, exist_ok=True)
+   821	    
+   822	    audio_file = cache_dir / f"turn_{req.turn_index}.mp3"
+   823	    audio_url = f"/audio_cache/{safe_id}/turn_{req.turn_index}.mp3"
+   824	    
+   825	    # Return from cache if exists
+   826	    if audio_file.exists():
+   827	        return {"status": "success", "audio_url": audio_url}
+   828	        
+   829	    # Map speaker to voice ID dynamically
+   830	    speaker_clean = req.speaker.lower().strip()
+   831	    is_sarah = (speaker_clean == "sarah" or speaker_clean == "host a")
+   832	    
+   833	    # Check if custom voice IDs are specified in .env
+   834	    custom_sarah = os.getenv("ELEVEN_LABS_SARAH_VOICE_ID")
+   835	    custom_dan = os.getenv("ELEVEN_LABS_DAN_VOICE_ID")
+   836	    
+   837	    sarah_voice_id = custom_sarah
+   838	    dan_voice_id = custom_dan
+   839	    
+   840	    if not sarah_voice_id or not dan_voice_id:
+   841	        # Dynamically fetch voices from ElevenLabs account
+   842	        dyn_sarah, dyn_dan = await get_user_voice_ids(api_key)
+   843	        if dyn_sarah:
+   844	            sarah_voice_id = sarah_voice_id or dyn_sarah
+   845	        if dyn_dan:
+   846	            dan_voice_id = dan_voice_id or dyn_dan
+   847	            
+   848	    # Ultimate static fallback
+   849	    # EXAVITQu4vr4xnSDxMaL (Bella - Female), ErXwobaYiN019PkySvjV (Antoni - Male)
+   850	    sarah_voice_id = sarah_voice_id or "EXAVITQu4vr4xnSDxMaL"
+   851	    dan_voice_id = dan_voice_id or "ErXwobaYiN019PkySvjV"
+   852	    
+   853	    voice_id = sarah_voice_id if is_sarah else dan_voice_id
+   854	    
+   855	    import httpx
+   856	    headers = {
+   857	        "xi-api-key": api_key,
+   858	        "Content-Type": "application/json"
+   859	    }
+   860	    data = {
+   861	        "text": req.text,
+   862	        "model_id": "eleven_turbo_v2",
+   863	        "voice_settings": {
+   864	            "stability": 0.5,
+   865	            "similarity_boost": 0.75
+   866	        }
+   867	    }
+   868	    
+   869	    try:
+   870	        print(f"Requesting ElevenLabs TTS: {req.speaker} -> Voice ID {voice_id}...")
+   871	        async with httpx.AsyncClient() as client:
+   872	            response = await client.post(
+   873	                f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
+   874	                headers=headers,
+   875	                json=data,
+   876	                timeout=30.0
+   877	            )
+   878	            
+   879	            if response.status_code != 200:
+   880	                raise HTTPException(
+   881	                    status_code=response.status_code,
+   882	                    detail=f"ElevenLabs TTS error: {response.text}"
+   883	                )
+   884	                
+   885	            # Write to disk
+   886	            with open(audio_file, "wb") as f:
+   887	                f.write(response.content)
+   888	                
+   889	            return {"status": "success", "audio_url": audio_url}
+   890	            
+   891	    except Exception as e:
+   892	        if isinstance(e, HTTPException):
+   893	            raise e
+   894	        raise HTTPException(
+   895	            status_code=500,
+   896	            detail=f"Failed to generate ElevenLabs TTS audio: {str(e)}"
+   897	        )
+   898	
+   899	@app.get("/api/config")
+   900	async def get_config():
+   901	    openrouter_key = os.getenv("OPENROUTER_API_KEY")
+   902	    if openrouter_key:
+   903	        model_name = os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.1-70b-instruct")
+   904	        return {"provider": "OpenRouter", "model": model_name}
+   905	    return {"provider": "Gemini", "model": "gemini-2.5-flash"}
+   906	
+   907	# Mount static directory
+   908	app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
+   909	
+   910	if __name__ == "__main__":
+   911	    import uvicorn
+   912	    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)

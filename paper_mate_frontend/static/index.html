@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PaperMate — Interactive arXiv Dashboard</title>
+    <!-- Google Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Plus+Jakarta+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <!-- FontAwesome Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <!-- Marked.js for Markdown Rendering -->
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <!-- KaTeX for Math/LaTeX Rendering -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.8/dist/katex.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/katex@0.16.8/dist/katex.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/marked-katex-extension/lib/index.umd.js"></script>
+    <script>
+        // Tell marked.js to use KaTeX for math blocks ($ and $$)
+        marked.use(markedKatex({ throwOnError: false, displayMode: true }));
+    </script>
+    <!-- Custom CSS -->
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <!-- Top Futuristic Navbar -->
+    <header class="navbar">
+        <div class="logo">
+            <i class="fa-solid fa-graduation-cap glow-icon"></i>
+            <span>Paper<span class="highlight-text">Mate</span></span>
+        </div>
+        <div class="status-indicator">
+            <span class="indicator-dot"></span>
+            <span id="model-status-text">Detecting active AI...</span>
+        </div>
+    </header>
+
+    <main class="dashboard-container">
+        <!-- Section 1: URL Input and Recent Papers -->
+        <section class="control-panel card">
+            <h2><i class="fa-solid fa-magnifying-glass"></i> Explore arXiv Papers</h2>
+            
+            <form id="url-form" class="url-input-container">
+                <input 
+                    type="text" 
+                    id="arxiv-url" 
+                    placeholder="Paste arXiv paper link (e.g., https://arxiv.org/abs/1706.03762) or enter ID..."
+                    required
+                >
+                <button type="submit" id="submit-btn">
+                    <span>Analyze Paper</span>
+                    <i class="fa-solid fa-wand-magic-sparkles"></i>
+                </button>
+            </form>
+            <div id="error-container" class="error-msg hide"></div>
+
+            <!-- Suggestion Grid -->
+            <div class="recent-section">
+                <h3 id="recent-header">
+                    <span id="recent-toggle-btn" class="toggle-btn"><i class="fa-solid fa-chevron-down"></i></span>
+                    <i class="fa-solid fa-fire"></i> Recent in cs.AI (Artificial Intelligence)
+                </h3>
+                <div id="recent-papers-collapsible" class="collapsible-content">
+                    <div id="recent-papers-grid" class="recent-grid">
+                        <!-- Shimmer Loaders initially -->
+                        <div class="paper-card shimmer-card"></div>
+                        <div class="paper-card shimmer-card"></div>
+                        <div class="paper-card shimmer-card"></div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Loading Overlay (Glassmorphism) -->
+        <div id="loading-overlay" class="loading-overlay hide">
+            <div class="loader-content">
+                <div class="spinner-container">
+                    <div class="spinner-ring"></div>
+                    <i class="fa-solid fa-brain loader-brain"></i>
+                </div>
+                <h3 id="loading-status-title">Parsing and Analyzing PDF...</h3>
+                <p>Downloading paper, extracting sections, and pre-computing simple-word summaries.</p>
+                <div class="progress-bar">
+                    <div class="progress-fill"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Section 2: Main Workspace (initially hidden until paper loaded) -->
+        <section id="workspace" class="workspace-section hide">
+            <!-- Workspace Header with paper details -->
+            <div class="workspace-header card">
+                <h1 id="paper-title">Paper Title</h1>
+                <p id="paper-authors">Authors...</p>
+            </div>
+
+            <div class="side-by-side-layout">
+                <!-- Left Panel: Paper Contents -->
+                <div class="left-panel-viewer">
+                    <div class="reader-toolbar">
+                        <div class="zoom-controls">
+                            <button id="zoom-out-btn" title="Zoom Out"><i class="fa-solid fa-minus"></i></button>
+                            <span id="zoom-level">100%</span>
+                            <button id="zoom-in-btn" title="Zoom In"><i class="fa-solid fa-plus"></i></button>
+                            <span class="toolbar-separator"></span>
+                            <button id="toggle-focus-btn" class="tool-btn" title="Toggle Focus Mode (Fullscreen Workspace)">
+                                <i class="fa-solid fa-maximize"></i> Focus Mode
+                            </button>
+                        </div>
+                        <div class="highlighter-toggle">
+                            <button id="tool-pen" class="tool-btn active" title="Pen Text Highlighter">
+                                <i class="fa-solid fa-highlighter"></i> Pen
+                            </button>
+                            <button id="tool-box" class="tool-btn" title="Box Area Selector">
+                                <i class="fa-solid fa-vector-square"></i> Box
+                            </button>
+                        </div>
+                        <div class="tip-banner">
+                            <i class="fa-solid fa-lightbulb"></i> Select text (Pen) or drag a box (Box).
+                        </div>
+                    </div>
+                    <div class="paper-scroll-container">
+                        <div id="paper-content-area" class="paper-body">
+                            <!-- Dynamic rendered sections -->
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Right Panel: AI Companion (Split Vertically) -->
+                <div class="right-panel-ai">
+                    <!-- Bottom Sub-panel: Concept Explainer & Exporter -->
+                    <div class="explainer-panel card">
+                        <div class="panel-header-tabs">
+                            <button id="tab-explainer" class="panel-tab-btn active">
+                                <i class="fa-solid fa-bolt"></i> AI Explainer
+                            </button>
+                            <button id="tab-notebooklm" class="panel-tab-btn">
+                                <i class="fa-solid fa-book-open"></i> NotebookLM Suite
+                            </button>
+                        </div>
+                        
+                        <!-- TAB PAGE 1: AI EXPLAINER -->
+                        <div id="page-explainer" class="tab-page">
+                            <div class="panel-header-sub">
+                                <h3>AI Concept Explainer</h3>
+                                <div class="action-buttons-group" style="display: flex; gap: 0.5rem;">
+                                    <button id="save-gdrive-btn" class="download-btn" title="Save Explanation to Google Drive" style="background: rgba(46, 204, 113, 0.15) !important; border-color: rgba(46, 204, 113, 0.3) !important; color: #2ecc71 !important;">
+                                        <i class="fa-solid fa-cloud-arrow-up"></i> Save to Drive
+                                    </button>
+                                    <button id="download-md-btn" class="download-btn" title="Download Review Guide as Markdown">
+                                        <i class="fa-solid fa-download"></i> Download .md
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="panel-body">
+                                <!-- Highlighted text context -->
+                                <div class="highlight-context hide" id="highlight-context-box">
+                                    <div class="context-title">Selected Text:</div>
+                                    <blockquote id="selected-text-quote">Text...</blockquote>
+                                </div>
+                                <div id="explanation-text-container" class="markdown-content">
+                                    <p class="placeholder-text">Highlight any equation, concept, or paragraph in the reader panel and click the popup to get a breakdown, terms definition, and 2 concrete examples here.</p>
+                                </div>
+                                <div id="explainer-loader" class="mini-loader hide">
+                                    <div class="mini-spinner"></div>
+                                    <span>Generating AI tutor explanation...</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- TAB PAGE 2: NOTEBOOKLM STUDY SUITE -->
+                        <div id="page-notebooklm" class="tab-page hide">
+                            <div class="panel-header-sub">
+                                <h3>NotebookLM Study Suite</h3>
+                            </div>
+                            <div class="panel-body">
+                                <!-- Initial state when study suite hasn't been generated yet -->
+                                <div id="notebooklm-initial" class="notebooklm-empty-state">
+                                    <i class="fa-solid fa-microchip-センサ empty-icon" style="font-size: 2.5rem; color: var(--accent-blue); margin-bottom: 1rem; opacity: 0.85;"></i>
+                                    <h4>Generate Study Materials</h4>
+                                    <p>Analyze the full paper to generate an executive Briefing Document, a Q&A FAQ list, and an interactive Podcast-style Audio Overview script.</p>
+                                    <button id="generate-notebooklm-btn" class="submit-btn primary-btn" style="margin-top: 1.5rem; padding: 0.75rem 1.5rem; width: auto; align-self: center;">
+                                        <i class="fa-solid fa-wand-magic-sparkles"></i> Generate Study Suite
+                                    </button>
+                                </div>
+
+                                <!-- Loading indicator -->
+                                <div id="notebooklm-loader" class="notebooklm-loader-state hide">
+                                    <div class="spinner-container">
+                                        <div class="spinner-ring"></div>
+                                        <i class="fa-solid fa-microphone-lines loader-brain"></i>
+                                    </div>
+                                    <h4>Generating Study Materials & Dialogue Script...</h4>
+                                    <p>This takes about 5-10 seconds as we pre-generate Briefing Docs, Podcast Script, and FAQs.</p>
+                                </div>
+
+                                <!-- Generated Suite content -->
+                                <div id="notebooklm-content" class="notebooklm-content-layout hide">
+                                    <div class="suite-sub-tabs" style="display: none !important;">
+                                        <button id="subtab-briefing" class="suite-sub-tab-btn active">Briefing Doc</button>
+                                        <button id="subtab-podcast" class="suite-sub-tab-btn">Audio Overview</button>
+                                        <button id="subtab-faq" class="suite-sub-tab-btn">FAQ Sheet</button>
+                                    </div>
+
+                                    <div class="suite-tab-pages">
+                                        <!-- Briefing Doc page -->
+                                        <div id="suite-page-briefing" class="suite-tab-page markdown-content hide" style="display: none !important;">
+                                            <!-- Rendered briefing doc -->
+                                        </div>
+
+                                        <!-- Podcast script page -->
+                                        <div id="suite-page-podcast" class="suite-tab-page">
+                                            <!-- Custom Audio Player controls -->
+                                            <div class="podcast-player-card">
+                                                <div class="player-controls">
+                                                    <button id="podcast-play-btn" class="player-ctrl-btn" title="Play Audio Overview"><i class="fa-solid fa-play"></i> Play</button>
+                                                    <button id="podcast-pause-btn" class="player-ctrl-btn hide" title="Pause"><i class="fa-solid fa-pause"></i> Pause</button>
+                                                    <button id="podcast-stop-btn" class="player-ctrl-btn" title="Stop & Reset"><i class="fa-solid fa-stop"></i> Stop</button>
+                                                    <span class="player-status" id="player-status-text">Ready to play</span>
+                                                </div>
+                                                <div class="voice-selector-container" style="display: none !important;">
+                                                    <label for="voice-select"><i class="fa-solid fa-sliders"></i> Voice Profile:</label>
+                                                    <select id="voice-select">
+                                                        <option value="default">Default Alternating Voices</option>
+                                                        <!-- Dynamic speech voices will be populated via JS -->
+                                                    </select>
+                                                </div>
+                                            </div>
+                                            
+                                            <div class="podcast-script-timeline hide" id="podcast-script-timeline" style="display: none !important;">
+                                                <!-- Podcast script dialogue bubbles -->
+                                            </div>
+                                        </div>
+
+                                        <!-- FAQ page -->
+                                        <div id="suite-page-faq" class="suite-tab-page hide">
+                                            <div class="faq-list" id="faq-list-container">
+                                                <!-- FAQ items dynamic -->
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <div id="explain-tooltip" class="explain-tooltip hide">
+        <button id="explain-btn">
+            <i class="fa-solid fa-brain"></i> Explain Concept
+        </button>
+    </div>
+
+    <!-- Custom JS -->
+    <script src="app.js?v=2"></script>
+</body>
+</html>

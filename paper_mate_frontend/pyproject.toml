@@ -1,0 +1,26 @@
+[project]
+name = "paper-mate-frontend"
+version = "0.1.0"
+description = "A premium dashboard for reviewing arXiv research papers using Gemini"
+authors = [
+    {name = "Kaggle Student", email = "daneshwari.mmm@gmail.com"},
+]
+dependencies = [
+    "fastapi>=0.110.0",
+    "uvicorn>=0.28.0",
+    "google-adk>=2.0.0",
+    "google-genai>=2.10.0",
+    "pypdf[image]>=4.1.0",
+    "python-dotenv>=1.0.1",
+    "google-api-python-client>=2.120.0",
+    "google-auth-oauthlib>=1.2.0",
+    "google-auth-httplib2>=0.2.0",
+]
+requires-python = ">=3.11"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["."]
